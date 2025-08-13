@@ -102,7 +102,11 @@ function transformSingle({
     if ((recEmbType === 'app.bsky.embed.record' && embed['$type'] === 'app.bsky.embed.record#view') ||
       (recEmbType === 'app.bsky.embed.recordWithMedia' && embed['$type'] === 'app.bsky.embed.recordWithMedia#view')) {
       try {
-        const { handle, displayName } = (embed.record.author ?? embed.record.record?.author) ?? embed.record.creator;
+        const authorInfo = (embed.record.author ?? embed.record.record?.author) ?? embed.record.creator;
+        if (!authorInfo) {
+          return null;
+        }
+        const { handle, displayName } = authorInfo;
         const createdAt = embed.record.value?.createdAt ?? (embed.record.record?.createdAt ?? embed.record.record?.value?.createdAt);
         const text = (embed.record.value?.text ?? embed.record?.record?.value?.text) ?? embed.record.record?.description;
         embedRecords.push(`"${text}" -- @${handle} / ${displayName} at ${createdAt}`);
@@ -135,7 +139,7 @@ function transformSingle({
 }
 
 function transformFeed(allData) {
-  return allData.map(transformSingle);
+  return allData.map(transformSingle).filter(x => x !== null);
 }
 
 function repliesFromAuthor(postObj) {
