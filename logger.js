@@ -1,6 +1,6 @@
-const fs = require('fs');
-const path = require('path');
-const util = require('util');
+import fs from 'node:fs';
+import path from 'node:path';
+import util from 'node:util';
 
 const LEVELS = ['log', 'warn', 'error', 'debug'];
 
@@ -55,4 +55,4 @@ function initialize(name, overrideConsole = true, logPath = '.') {
 initialize.enableLevel = enableLevel;
 initialize.disableLevel = disableLevel;
 
-module.exports = { default: initialize };
+export default initialize;

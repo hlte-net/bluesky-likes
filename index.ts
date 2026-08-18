@@ -2,9 +2,10 @@ import { AtpAgent, ComAtprotoServerCreateSession, AtpSessionEvent, AtpSessionDat
 import { input } from '@inquirer/prompts';
 import { Redis } from 'ioredis';
 import { webcrypto } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import { writeFile } from 'fs/promises';
 import { importKeyFromHexString, hlteFetch } from 'hlte-fetch';
-import logger from './logger';
+import logger from './logger.js';
 
 const IDENT = process.env.BLUESKY_IDENT;
 const START_TS = Date.now();
@@ -145,7 +146,11 @@ function transformFeed(allData) {
 function repliesFromAuthor(postObj) {
   const { post, replies } = postObj;
   let returnReplies = [];
-  const authorsChildren = replies.filter((fPost) => fPost?.author?.did === post?.author?.did);
+  // Thread replies are ThreadViewPost objects, so the author lives at
+  // .post.author.did -- as the aChild.post.record access below assumes.
+  // Reading .author.did directly always missed, so this filter never matched
+  // and processThread always returned [].
+  const authorsChildren = (replies ?? []).filter((fPost) => fPost?.post?.author?.did === post?.author?.did);
 
   for (const aChild of authorsChildren) {
     returnReplies = [...returnReplies, aChild.post.record];
@@ -164,8 +169,13 @@ function processThread(threadDataObj) {
 async function pollFeed(agent: AtpAgent, redis: Redis, key: webcrypto.CryptoKey, actor: string, actorHandle: string): Promise<void> {
   let allData = [];
   let cursor = undefined;
-  while (true) {
-    const { data } = await agent.getActorLikes({ actor, limit: 100, cursor });
+  let pages = 0;
+  const seenUris = new Set<string>();
+  const tFetch = Date.now();
+
+  while (!shuttingDown) {
+    const { data } = await agent.getActorLikes(
+      { actor, limit: 100, cursor }, { signal: abortController.signal });
 
     if (!data.feed.length) {
       break;
@@ -175,21 +185,67 @@ async function pollFeed(agent: AtpAgent, redis: Redis, key: webcrypto.CryptoKey,
       console.debug(`Page had less (${data.feed.length}) than expected!`);
     }
 
+    // The API can hand back a full page with no cursor at the end of the feed.
+    // Without this guard `cursor` goes undefined, we silently restart from page
+    // one, and this loop never terminates.
+    const before = seenUris.size;
+    for (const e of data.feed) { seenUris.add(e.post.uri); }
+    if (seenUris.size === before) {
+      console.warn(`Page ${pages + 1} was entirely duplicate URIs; pagination ` +
+        `wrapped around (cursor=${data.cursor}). Stopping to avoid an infinite loop.`);
+      break;
+    }
+
     allData = allData.concat(data.feed);
     cursor = data.cursor;
+    ++pages;
+    if (pages % 25 === 0) {
+      console.log(`Fetched ${pages} pages / ${allData.length} likes so far ` +
+        `(${((Date.now() - tFetch) / 1000).toFixed(1)}s)...`);
+    }
     console.debug(`Getting next page at cursor ${cursor}`);
+
+    if (!cursor) {
+      console.debug(`Server returned no cursor after ${data.feed.length} items; end of feed.`);
+      break;
+    }
   }
+
+  console.log(`Fetched full likes feed: ${pages} pages, ${allData.length} entries, ` +
+    `${((Date.now() - tFetch) / 1000).toFixed(1)}s`);
+
+  if (shuttingDown) { return; }
 
   if (process.env.BSKYHLTE_DUMP_FEED) {
+    const tDump = Date.now();
     // purposefully don't await (best effort)
-    writeFile(`last-feed_${actorHandle}.json`, JSON.stringify(allData, null, 2));
+    writeFile(`last-feed_${actorHandle}.json`, JSON.stringify(allData, null, 2))
+      .then(() => console.debug(`Feed dump written in ${((Date.now() - tDump) / 1000).toFixed(1)}s`));
   }
 
+  const tXform = Date.now();
   const xformed = transformFeed(allData);
   console.debug(`Full likes feed has ${allData.length} entries`);
+  console.debug(`transformFeed kept ${xformed.length}/${allData.length} in ` +
+    `${((Date.now() - tXform) / 1000).toFixed(1)}s`);
 
-  for (const entry of xformed) {
-    if (!(await redis.sismember(REDIS_SET_NAME, entry.uri))) {
+  // One pipelined round trip instead of ~12k sequential sismember awaits.
+  const tMember = Date.now();
+  const pipeline = redis.pipeline();
+  xformed.forEach((e) => pipeline.sismember(REDIS_SET_NAME, e.uri));
+  const memberResults = await pipeline.exec();
+  const newEntries = xformed.filter((_, i) => !memberResults[i][1]);
+  console.log(`${newEntries.length} new post(s) to process ` +
+    `(${xformed.length - newEntries.length} already seen).`);
+  console.debug(`Membership check took ${((Date.now() - tMember) / 1000).toFixed(1)}s`);
+
+  if (process.env.BSKYHLTE_DIAG_ONLY) {
+    console.log('BSKYHLTE_DIAG_ONLY is set; stopping before any posting.');
+    return shutdown();
+  }
+
+  for (const entry of newEntries) {
+    if (!shuttingDown) {
       const { uri, userUrl, text, handle, displayName, createdAt,
         embedImages, embedText, embedRecords, replyCount } = entry;
 
@@ -219,7 +275,7 @@ async function pollFeed(agent: AtpAgent, redis: Redis, key: webcrypto.CryptoKey,
         const childData = (await agent.getPostThread({
           uri,
           depth: Math.min(replyCount, THREAD_MAX_FETCH_DEPTH)
-        })).data;
+        }, { signal: abortController.signal })).data;
 
         const children = processThread(childData);
         if (children.length) {
@@ -266,14 +322,39 @@ async function agentSessionWasRefreshed(redis: Redis, event: AtpSessionEvent, se
 }
 
 
-let pollFeedHandle: NodeJS.Timeout;
+let pollFeedHandle: NodeJS.Timeout | null;
 let resolver = (_) => { };
+let shuttingDown = false;
+const abortController = new AbortController();
 const redis = new Redis(process.env.REDIS_URL);
+
 function shutdown() {
+  // A second signal means the graceful path is wedged; leave immediately
+  // rather than making the user reach for `kill -9`.
+  if (shuttingDown) {
+    console.log('Second signal received; exiting now.');
+    return process.exit(130);
+  }
+
+  shuttingDown = true;
   console.log('Ending...');
-  redis.disconnect();
+
+  // Cancel in-flight XRPC requests. Without this, pollFeed keeps paging after
+  // we've "shut down" and its .then() schedules a fresh 37s poll timer behind
+  // our back, which holds the event loop open forever.
+  abortController.abort();
   clearTimeout(pollFeedHandle);
   resolver((pollFeedHandle = null));
+
+  redis.quit().catch(() => redis.disconnect());
+
+  // Backstop for any stray handle (keep-alive socket, log write stream).
+  // unref'd so it never itself delays a clean exit.
+  setTimeout(() => {
+    console.log('Exit is taking too long; forcing.');
+    process.exit(0);
+  }, 5000).unref();
+
   console.log('Done.');
 }
 
@@ -306,7 +387,9 @@ async function main() {
       resolver = resolve;
       console.debug('Waking up...');
       pollFeed(agent, redis, key, did, handle)
-        .then(() => setTimeout(() => resolve(true), POLLING_FREQ_SECONDS * 1000))
+        .then(() => shuttingDown
+          ? null
+          : setTimeout(() => resolve(true), POLLING_FREQ_SECONDS * 1000))
         .then(timeoutHandle => (pollFeedHandle = timeoutHandle))
         .then(() => {
           if (process.env.BSKYHLTE_NO_PROCESSING) {
@@ -322,12 +405,9 @@ async function main() {
   } while (pollFeedHandle);
 }
 
-if (require.main === module) {
+export { transformFeed, processThread };
+
+// ESM equivalent of the old `require.main === module` guard.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main();
-}
-else {
-  module.exports = {
-    transformFeed,
-    processThread,
-  };
 }
