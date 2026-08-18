@@ -13,7 +13,23 @@ logger(`bluesky-likes_${IDENT}`);
 
 const POLLING_FREQ_SECONDS = Number.parseInt(process.env.BSKYHLTE_POLLING_FREQ_SECONDS ?? '67');
 const THREAD_MAX_FETCH_DEPTH = Number.parseInt(process.env.BSKYHLTE_THREAD_MAX_FETCH_DEPTH ?? '100');
+// A steady-state poll only needs to read back to the last like it fully
+// handled. A full sweep reconciles the entire history; it is required before a
+// watermark exists, and afterwards acts as a periodic self-heal in case the
+// watermark and the processed-URI set ever drift apart.
+// Set BSKYHLTE_FULL_SWEEP_EVERY=0 to disable periodic full sweeps entirely.
+const FULL_SWEEP_EVERY = Number.parseInt(process.env.BSKYHLTE_FULL_SWEEP_EVERY ?? '100');
+let pollCycle = 0;
+
 const REDIS_SET_NAME = `hlte:bluesky-likes:${IDENT}:processed-uris`;
+const REDIS_WATERMARK_NAME = `hlte:bluesky-likes:${IDENT}:likes-watermark`;
+
+// getActorLikes orders strictly by the *like record's* TID, descending, and its
+// cursor is exactly the last entry's TID. That TID is also on each entry as
+// post.viewer.like, so a persisted TID is an exact resume boundary. TIDs are
+// fixed-width base32, so lexicographic order == chronological order.
+const likeTid = (entry): string | undefined =>
+  entry?.post?.viewer?.like?.split('/').pop();
 const REDIS_SESSION_NAME = `hlte:bluesky-likes:${IDENT}:saved-session`;
 
 type HLTEPostPayload = {
@@ -70,6 +86,7 @@ function transformSingle({
     record,
     embed,
     replyCount,
+    viewer,
   } }) {
   const [, type, urlId] = uri.slice('at://'.length).split('/');
 
@@ -135,6 +152,7 @@ function transformSingle({
     uri, handle, displayName, text: (record as any).text,
     embed, embedImages, embedText, embedRecords,
     createdAt: (record as any).createdAt, replyCount,
+    likeTid: viewer?.like?.split('/').pop(),
     userUrl: `https://bsky.app/profile/${handle}/post/${urlId}`,
   }
 }
@@ -166,12 +184,47 @@ function processThread(threadDataObj) {
   return repliesFromAuthor(threadDataObj.thread);
 }
 
+// Invariant: every like at or below the watermark has been fully handled.
+// Advance it only as far as the *oldest failure* in this cycle, so a post that
+// failed is retried next cycle instead of being stranded above the boundary.
+// Never regress: a persistent ancient failure would otherwise force a full
+// re-scan on every cycle. Those are left to the periodic full sweep.
+async function advanceWatermark(redis: Redis, scannedTids: (string | undefined)[],
+  failedTids: Set<string>, previous: string | null): Promise<void> {
+  let next = previous;
+
+  for (let i = scannedTids.length - 1; i >= 0; i--) { // oldest -> newest
+    const tid = scannedTids[i];
+    if (!tid) { continue; }
+    if (failedTids.has(tid)) { break; }
+    next = tid;
+  }
+
+  if (next && (!previous || next > previous)) {
+    await redis.set(REDIS_WATERMARK_NAME, next);
+    console.debug(`Likes watermark advanced ${previous ?? '(unset)'} -> ${next}`);
+  } else if (failedTids.size) {
+    console.debug(`Watermark held at ${previous ?? '(unset)'}; ${failedTids.size} failure(s) to retry.`);
+  }
+}
+
 async function pollFeed(agent: AtpAgent, redis: Redis, key: webcrypto.CryptoKey, actor: string, actorHandle: string): Promise<void> {
+  const cycle = pollCycle++;
+  const watermark = await redis.get(REDIS_WATERMARK_NAME);
+  const fullSweep = !watermark || (FULL_SWEEP_EVERY > 0 && (cycle % FULL_SWEEP_EVERY) === 0);
   let allData = [];
+  let newEntries = [];
+  const scannedTids: (string | undefined)[] = [];
+  let scanned = 0;
   let cursor = undefined;
   let pages = 0;
+  let reachedWatermark = false;
   const seenUris = new Set<string>();
   const tFetch = Date.now();
+
+  console.debug(fullSweep
+    ? `Full sweep: reconciling the entire likes history (watermark ${watermark ?? 'unset'}).`
+    : `Incremental scan: reading back to watermark ${watermark}.`);
 
   while (!shuttingDown) {
     const { data } = await agent.getActorLikes(
@@ -196,14 +249,47 @@ async function pollFeed(agent: AtpAgent, redis: Redis, key: webcrypto.CryptoKey,
       break;
     }
 
-    allData = allData.concat(data.feed);
-    cursor = data.cursor;
+    // Truncate at the exact entry the watermark refers to; everything from
+    // there down was fully handled on an earlier cycle.
+    let page = data.feed;
+    if (!fullSweep) {
+      const boundary = page.findIndex((e) => {
+        const tid = likeTid(e);
+        return tid && tid <= watermark;
+      });
+      if (boundary !== -1) {
+        reachedWatermark = true;
+        page = page.slice(0, boundary);
+      }
+    }
+
+    // Only a full sweep needs the raw feed retained, and only for the dump.
+    if (fullSweep) {
+      allData = allData.concat(data.feed);
+    }
     ++pages;
+
+    for (const e of page) { scannedTids.push(likeTid(e)); }
+
+    const xformedPage = transformFeed(page);
+    scanned += xformedPage.length;
+    const pipeline = redis.pipeline();
+    xformedPage.forEach((e) => pipeline.sismember(REDIS_SET_NAME, e.uri));
+    const memberResults = await pipeline.exec();
+    const pageNew = xformedPage.filter((_, i) => !memberResults[i][1]);
+    newEntries = newEntries.concat(pageNew);
+
+    cursor = data.cursor;
     if (pages % 25 === 0) {
-      console.log(`Fetched ${pages} pages / ${allData.length} likes so far ` +
+      console.log(`Fetched ${pages} pages / ${scanned} likes so far ` +
         `(${((Date.now() - tFetch) / 1000).toFixed(1)}s)...`);
     }
-    console.debug(`Getting next page at cursor ${cursor}`);
+    console.debug(`Getting next page at cursor ${cursor} ` +
+      `(${pageNew.length} new on page ${pages})`);
+
+    if (reachedWatermark) {
+      break;
+    }
 
     if (!cursor) {
       console.debug(`Server returned no cursor after ${data.feed.length} items; end of feed.`);
@@ -211,38 +297,34 @@ async function pollFeed(agent: AtpAgent, redis: Redis, key: webcrypto.CryptoKey,
     }
   }
 
-  console.log(`Fetched full likes feed: ${pages} pages, ${allData.length} entries, ` +
-    `${((Date.now() - tFetch) / 1000).toFixed(1)}s`);
+  console.log(`${fullSweep ? 'Full sweep' : 'Incremental scan'}: ${pages} page(s), ` +
+    `${scanned} likes examined in ${((Date.now() - tFetch) / 1000).toFixed(1)}s` +
+    `${reachedWatermark ? ' (reached watermark)' : ''}`);
 
   if (shuttingDown) { return; }
 
+  // The dump is meant to be the whole feed, so only write it on a full sweep --
+  // an incremental cycle would otherwise clobber it with a single page.
   if (process.env.BSKYHLTE_DUMP_FEED) {
-    const tDump = Date.now();
-    // purposefully don't await (best effort)
-    writeFile(`last-feed_${actorHandle}.json`, JSON.stringify(allData, null, 2))
-      .then(() => console.debug(`Feed dump written in ${((Date.now() - tDump) / 1000).toFixed(1)}s`));
+    if (fullSweep) {
+      const tDump = Date.now();
+      // purposefully don't await (best effort)
+      writeFile(`last-feed_${actorHandle}.json`, JSON.stringify(allData, null, 2))
+        .then(() => console.debug(`Feed dump written in ${((Date.now() - tDump) / 1000).toFixed(1)}s`));
+    } else {
+      console.debug('Skipping feed dump: not a full sweep this cycle.');
+    }
   }
 
-  const tXform = Date.now();
-  const xformed = transformFeed(allData);
-  console.debug(`Full likes feed has ${allData.length} entries`);
-  console.debug(`transformFeed kept ${xformed.length}/${allData.length} in ` +
-    `${((Date.now() - tXform) / 1000).toFixed(1)}s`);
-
-  // One pipelined round trip instead of ~12k sequential sismember awaits.
-  const tMember = Date.now();
-  const pipeline = redis.pipeline();
-  xformed.forEach((e) => pipeline.sismember(REDIS_SET_NAME, e.uri));
-  const memberResults = await pipeline.exec();
-  const newEntries = xformed.filter((_, i) => !memberResults[i][1]);
   console.log(`${newEntries.length} new post(s) to process ` +
-    `(${xformed.length - newEntries.length} already seen).`);
-  console.debug(`Membership check took ${((Date.now() - tMember) / 1000).toFixed(1)}s`);
+    `(${scanned - newEntries.length} already seen).`);
 
   if (process.env.BSKYHLTE_DIAG_ONLY) {
     console.log('BSKYHLTE_DIAG_ONLY is set; stopping before any posting.');
     return shutdown();
   }
+
+  const failedTids = new Set<string>();
 
   for (const entry of newEntries) {
     if (!shuttingDown) {
@@ -297,6 +379,8 @@ async function pollFeed(agent: AtpAgent, redis: Redis, key: webcrypto.CryptoKey,
       if (response.status !== 204) {
         console.error(response);
         console.error(`bad hlte fetch: ${response.status} ${response.statusText}`);
+        // Blocks the watermark here, so this entry is retried next cycle.
+        if (entry.likeTid) { failedTids.add(entry.likeTid); }
         continue;
       }
 
@@ -305,6 +389,21 @@ async function pollFeed(agent: AtpAgent, redis: Redis, key: webcrypto.CryptoKey,
       console.log(`Posted ~${JSON.stringify(payload).length} bytes for ${userUrl}`);
     }
   }
+
+  // A cut-short cycle leaves entries unattempted, and BSKYHLTE_NO_PROCESSING
+  // never posts at all. Advancing the watermark in either case would skip them
+  // permanently, so leave it where it is.
+  if (shuttingDown) {
+    console.debug('Interrupted mid-cycle; leaving the watermark unchanged.');
+    return;
+  }
+
+  if (process.env.BSKYHLTE_NO_PROCESSING) {
+    console.debug('BSKYHLTE_NO_PROCESSING is set; leaving the watermark unchanged.');
+    return;
+  }
+
+  await advanceWatermark(redis, scannedTids, failedTids, watermark);
 }
 
 const waitMins = (headers: { [key: string]: string }): number =>
